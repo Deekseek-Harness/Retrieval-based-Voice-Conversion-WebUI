@@ -264,13 +264,14 @@ class RVC:
                         * self.index_rate
                         + (1 - self.index_rate) * feats[0][skip_head // 2 :]
                     )
-                else:
+                elif report_status:
                     printt(
                         i18n("索引无效：必须使用added_xxxx.index，不能使用trained_xxxx.index")
                     )
-            else:
-                if report_status:
-                    printt(i18n("索引检索失败或未启用"))
+            elif report_status and self.index_rate != 0:
+                # index_rate == 0 is a valid silent configuration; only
+                # warn when retrieval was requested but is unusable.
+                printt(i18n("索引不可用：请检查 index_path 是否为 added_*.index"))
         except Exception:
             traceback.print_exc()
             printt(i18n("索引检索失败"))

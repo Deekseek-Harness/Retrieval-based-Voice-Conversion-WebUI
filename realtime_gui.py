@@ -16,12 +16,13 @@ flag_vc = False
 
 def printt(strr, *args):
     if len(args) == 0:
-        print(strr)
+        print(strr, flush=True)
     else:
-        print(strr % args)
+        print(strr % args, flush=True)
 
 
 if __name__ == "__main__":
+    import collections
     import hashlib
     import json
     import re
@@ -43,6 +44,11 @@ if __name__ == "__main__":
     from tools.cuda_graph import cuda_graph_enabled, run_cuda_graph
 
     i18n = I18nAuto()
+    # Per-block logging is opt-in: the audio callback runs several times
+    # per second, so a normal run only emits one aggregated status line
+    # every REPORT_INTERVAL seconds.
+    VERBOSE = os.environ.get("RVC_REALTIME_VERBOSE", "0") == "1"
+    REPORT_INTERVAL = 5.0  # s
 
     class GUIConfig:
         def __init__(self) :
@@ -78,6 +84,13 @@ if __name__ == "__main__":
             self.input_devices_indices = None
             self.output_devices_indices = None
             self.stream = None
+            # Rolling statistics for the periodic status report; the audio
+            # thread only appends, all printing happens on the UI thread.
+            self.perf_times = collections.deque(maxlen=256)
+            self.perf_sola = collections.deque(maxlen=256)
+            self.perf_blocks = 0
+            self.perf_slow = 0
+            self.perf_last_report = time.time()
             self.update_devices()
             self.launcher()
 
@@ -454,7 +467,12 @@ if __name__ == "__main__":
         def event_handler(self):
             global flag_vc
             while True:
-                event, values = self.window.read()
+                event, values = self.window.read(timeout=500)
+                if event == sg.TIMEOUT_EVENT:
+                    # Periodic housekeeping on the UI thread: aggregated
+                    # status line + refresh of the inference-time readout.
+                    self.report_perf()
+                    continue
                 if event == sg.WINDOW_CLOSED:
                     # Remember the picked .pth/.index even when the stream was
                     # never restarted, so the next launch does not silently
@@ -606,6 +624,55 @@ if __name__ == "__main__":
                 elif event == "stop_vc" or event != "start_vc":
                     # Other parameters do not support hot update
                     self.stop_stream()
+
+        def report_perf(self, force=False):
+            """One aggregated status line per REPORT_INTERVAL instead of per block."""
+            now = time.time()
+            elapsed = now - self.perf_last_report
+            if elapsed < REPORT_INTERVAL and not force:
+                return
+            blocks, self.perf_blocks = self.perf_blocks, 0
+            slow, self.perf_slow = self.perf_slow, 0
+            times = list(self.perf_times)
+            solas = list(self.perf_sola)
+            self.perf_times.clear()
+            self.perf_sola.clear()
+            self.perf_last_report = now
+            if not blocks or not times:
+                return
+            times.sort()
+            avg_ms = sum(times) / len(times) * 1000.0
+            p95_ms = times[min(len(times) - 1, int(len(times) * 0.95))] * 1000.0
+            budget_ms = self.gui_config.block_time * 1000.0
+            sola_max = getattr(self, "sola_search_frame", 0)
+            printt(
+                i18n(
+                    "[实时] %.0fs / %d 块 | 推理 avg=%.0fms p95=%.0fms（预算 %.0fms，超预算 %d 块）"
+                    " | SOLA %d~%d（上限 %d） | 输出 %d Hz / %d 声道"
+                ),
+                elapsed,
+                blocks,
+                avg_ms,
+                p95_ms,
+                budget_ms,
+                slow,
+                min(solas) if solas else -1,
+                max(solas) if solas else -1,
+                sola_max,
+                getattr(self.gui_config, "samplerate", 0),
+                getattr(self.gui_config, "channels", 0),
+            )
+            if slow > blocks * 0.2:
+                printt(
+                    i18n(
+                        "[实时] 警告：两成以上的块没在预算内完成，会持续爆音/卡顿；"
+                        "可增大采样长度、降低 Index Rate 或改用更快的音高算法"
+                    )
+                )
+            try:
+                self.window["infer_time"].update(int(round(avg_ms)))
+            except Exception:
+                pass
 
         def save_selection(self, values):
             """Persist the .pth/.index picked in the UI without starting a stream."""
@@ -896,6 +963,9 @@ if __name__ == "__main__":
                     self.stream.abort()
                     self.stream.close()
                     self.stream = None
+                    # Flush the last partial interval so a short session
+                    # still produces one line of numbers.
+                    self.report_perf(force=True)
 
         def audio_callback(
             self, indata, outdata, frames, times, status
@@ -1043,7 +1113,9 @@ if __name__ == "__main__":
                 sola_offset = sola_offset.item()
             else:
                 sola_offset = torch.argmax(cor_nom[0, 0] / cor_den[0, 0])
-            printt(i18n("SOLA偏移：%d"), int(sola_offset))
+            sola_offset_value = int(sola_offset)
+            if VERBOSE:
+                printt(i18n("SOLA偏移：%d"), sola_offset_value)
             infer_wav = infer_wav[sola_offset:]
             infer_wav[: self.sola_buffer_frame] *= self.fade_in_window
             infer_wav[: self.sola_buffer_frame] += (
@@ -1060,9 +1132,15 @@ if __name__ == "__main__":
                 .numpy()
             )
             total_time = time.perf_counter() - start_time
-            if flag_vc:
-                self.window["infer_time"].update(int(total_time * 1000))
-            printt(i18n("推理耗时：%.2f秒"), total_time)
+            # Bookkeeping only: no console or Tk access from the audio
+            # thread, both are reported by report_perf() from the UI loop.
+            self.perf_times.append(total_time)
+            self.perf_sola.append(sola_offset_value)
+            self.perf_blocks += 1
+            if total_time > self.gui_config.block_time:
+                self.perf_slow += 1
+            if VERBOSE:
+                printt(i18n("推理耗时：%.3f秒"), total_time)
 
         def update_devices(self, hostapi_name=None):
             """获取设备列表"""
