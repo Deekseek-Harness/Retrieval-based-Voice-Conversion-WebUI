@@ -91,20 +91,136 @@ if __name__ == "__main__":
             self.perf_blocks = 0
             self.perf_slow = 0
             self.perf_last_report = time.time()
+            # label -> absolute path, rebuilt by list_models()
+            self.model_paths = {}
+            # row key -> original pack settings, so expanding the advanced
+            # fields re-creates the exact same layout instead of centering them
+            self._advanced_row_pack = {}
             self.update_devices()
             self.launcher()
 
+        # A 74-character absolute path can never show its file name in a
+        # 40-character combo, so the picker shows names only and the full
+        # path lives in tooltips / the advanced fields.
+        INDEX_ELIDE_LIMIT = 44
+
         def list_models(self):
-            """All .pth files available in assets/weights, for the model combo."""
+            """Model basenames for the combo; also fills self.model_paths."""
             folder = os.path.join(os.getcwd(), "assets", "weights")
+            mapping = {}
             try:
-                return sorted(
-                    os.path.join(folder, name)
-                    for name in os.listdir(folder)
-                    if name.lower().endswith(".pth")
-                ) or [""]
+                for name in sorted(os.listdir(folder)):
+                    if not name.lower().endswith(".pth"):
+                        continue
+                    label = name
+                    if label in mapping:
+                        # Same basename in subfolders: keep only the folder
+                        # segment that disambiguates them, never the full path.
+                        label = os.path.join(os.path.basename(folder), name)
+                    mapping[label] = os.path.join(folder, name)
             except Exception:
-                return [""]
+                pass
+            self.model_paths = mapping
+            return list(mapping)
+
+        def label_for_path(self, path):
+            if not path:
+                return ""
+            normalized = os.path.normcase(os.path.abspath(path))
+            for label, candidate in self.model_paths.items():
+                if os.path.normcase(os.path.abspath(candidate)) == normalized:
+                    return label
+            return os.path.basename(path)
+
+        @staticmethod
+        def elide_middle(text, limit):
+            """Keep both ends of an over-long name so ..._v2.index stays readable."""
+            if len(text) <= limit:
+                return text
+            keep = limit - 1
+            head = keep - keep // 2
+            tail = keep // 2
+            return text[:head] + "…" + text[-tail:]
+
+        def sync_selection_display(self, pth_path=None, index_path=None):
+            """Show file names; keep the absolute paths in tooltips/state."""
+            if pth_path is None:
+                pth_path = self.window["pth_path"].get()
+            if index_path is None:
+                index_path = self.window["index_path"].get()
+            try:
+                self.window["model_combo"].update(value=self.label_for_path(pth_path))
+                self.window["model_combo"].set_tooltip(pth_path or i18n("未选择模型"))
+            except Exception:
+                pass
+            try:
+                if index_path:
+                    shown = self.elide_middle(
+                        os.path.basename(index_path), self.INDEX_ELIDE_LIMIT
+                    )
+                    tooltip = index_path
+                else:
+                    shown = i18n("无")
+                    tooltip = i18n("未使用索引")
+                self.window["index_name"].update(value=shown)
+                self.window["index_name"].set_tooltip(tooltip)
+            except Exception:
+                pass
+
+        def on_paths_changed(self, pth_path=None, index_path=None):
+            """Persist the selection and stop a running stream only if it changed."""
+            if pth_path is None:
+                pth_path = self.window["pth_path"].get()
+            if index_path is None:
+                index_path = self.window["index_path"].get()
+            changed = (pth_path, index_path) != (
+                self.gui_config.pth_path,
+                self.gui_config.index_path,
+            )
+            self.gui_config.pth_path = pth_path
+            self.gui_config.index_path = index_path
+            self.sync_selection_display(pth_path, index_path)
+            self.save_selection({"pth_path": pth_path, "index_path": index_path})
+            if flag_vc and changed:
+                self.stop_stream()
+                printt(i18n("模型/索引已更改，已停止音频转换，请重新点击“开始音频转换”"))
+
+        def toggle_advanced(self, show):
+            """Collapse/expand the raw path fields without shifting the rows."""
+            rows = ("adv_pth_label", "adv_index_label")
+            fields = ("pth_path", "index_path")
+            try:
+                if show:
+                    for key in rows + fields:
+                        self.window[key].update(visible=True)
+                    for key in rows:
+                        frame = self.window[key].ParentRowFrame
+                        info = self._advanced_row_pack.get(key, {})
+                        kwargs = {
+                            name: info[name]
+                            for name in (
+                                "side",
+                                "fill",
+                                "expand",
+                                "anchor",
+                                "padx",
+                                "pady",
+                                "ipadx",
+                                "ipady",
+                            )
+                            if name in info
+                        }
+                        frame.pack(**kwargs)
+                else:
+                    for key in rows:
+                        frame = self.window[key].ParentRowFrame
+                        if key not in self._advanced_row_pack:
+                            self._advanced_row_pack[key] = frame.pack_info()
+                        frame.pack_forget()
+                    for key in rows + fields:
+                        self.window[key].update(visible=False)
+            except Exception:
+                printt(traceback.format_exc())
 
         def find_index_for(self, pth_path):
             """Best-effort match of an added_*.index for the selected model."""
@@ -183,6 +299,18 @@ if __name__ == "__main__":
 
         def launcher(self):
             data = self.load()
+            # config.json keeps absolute paths; the window only shows names, so
+            # seed the state here and let the display sync from it.
+            self.gui_config.pth_path = data.get("pth_path", "")
+            self.gui_config.index_path = data.get("index_path", "")
+            model_labels = self.list_models()
+            default_model = self.label_for_path(self.gui_config.pth_path)
+            index_path = self.gui_config.index_path
+            index_display = (
+                self.elide_middle(os.path.basename(index_path), self.INDEX_ELIDE_LIMIT)
+                if index_path
+                else i18n("无")
+            )
             sg.theme("LightBlue3")
             layout = [
                 [
@@ -192,22 +320,19 @@ if __name__ == "__main__":
                             [
                                 sg.Text(i18n("模型列表")),
                                 sg.Combo(
-                                    self.list_models(),
+                                    model_labels,
                                     key="model_combo",
-                                    default_value=data.get("pth_path", ""),
-                                    size=(55, 1),
+                                    default_value=default_model,
+                                    size=(40, 1),
                                     enable_events=True,
+                                    readonly=True,
+                                    tooltip=self.gui_config.pth_path,
                                 ),
                                 sg.Button(i18n("刷新"), key="refresh_models"),
-                            ],
-                            [
-                                sg.Input(
-                                    default_text=data.get("pth_path", ""),
-                                    key="pth_path",
-                                    enable_events=True,
-                                ),
                                 sg.FileBrowse(
                                     i18n("选择.pth文件"),
+                                    key="pth_browse",
+                                    target="pth_path",
                                     initial_folder=os.path.join(
                                         os.getcwd(), "assets/weights"
                                     ),
@@ -215,15 +340,52 @@ if __name__ == "__main__":
                                 ),
                             ],
                             [
-                                sg.Input(
-                                    default_text=data.get("index_path", ""),
-                                    key="index_path",
-                                    enable_events=True,
+                                sg.Text(i18n("索引文件")),
+                                sg.Text(
+                                    index_display,
+                                    key="index_name",
+                                    size=(46, 1),
+                                    tooltip=index_path,
                                 ),
                                 sg.FileBrowse(
                                     i18n("选择.index文件"),
+                                    key="index_browse",
+                                    target="index_path",
                                     initial_folder=os.path.join(os.getcwd(), "logs"),
                                     file_types=(("index 文件", "*.index"), ("所有文件", "*.*")),
+                                ),
+                            ],
+                            [
+                                sg.Checkbox(
+                                    i18n("高级：手动输入路径"),
+                                    key="advanced_paths",
+                                    enable_events=True,
+                                )
+                            ],
+                            [
+                                sg.Text(
+                                    i18n("模型文件路径"),
+                                    key="adv_pth_label",
+                                    visible=False,
+                                ),
+                                sg.Input(
+                                    default_text=self.gui_config.pth_path,
+                                    key="pth_path",
+                                    enable_events=True,
+                                    visible=False,
+                                ),
+                            ],
+                            [
+                                sg.Text(
+                                    i18n("索引文件路径"),
+                                    key="adv_index_label",
+                                    visible=False,
+                                ),
+                                sg.Input(
+                                    default_text=index_path,
+                                    key="index_path",
+                                    enable_events=True,
+                                    visible=False,
                                 ),
                             ],
                         ],
@@ -462,6 +624,8 @@ if __name__ == "__main__":
                 ],
             ]
             self.window = sg.Window("RVC - GUI", layout=layout, finalize=True)
+            self.toggle_advanced(False)
+            self.sync_selection_display()
             self.event_handler()
 
         def event_handler(self):
@@ -480,6 +644,14 @@ if __name__ == "__main__":
                     self.save_selection(values)
                     self.stop_stream()
                     exit()
+                if event == "advanced_paths":
+                    self.toggle_advanced(bool(values.get("advanced_paths")))
+                    continue
+                if event in ("pth_browse", "index_browse"):
+                    # FileBrowse has already written the chosen path into the
+                    # hidden input; refresh the name display and persist it.
+                    self.on_paths_changed()
+                    continue
                 if event == "reload_devices" or event == "sg_hostapi":
                     self.gui_config.sg_hostapi = values["sg_hostapi"]
                     self.update_devices(hostapi_name=values["sg_hostapi"])
@@ -505,27 +677,24 @@ if __name__ == "__main__":
                 if event == "refresh_models":
                     models = self.list_models()
                     self.window["model_combo"].Update(values=models)
+                    self.sync_selection_display()
                     printt(i18n("模型列表已刷新：%d 个"), len(models))
+                    continue
                 if event == "model_combo":
-                    path = values.get("model_combo") or ""
+                    path = self.model_paths.get(values.get("model_combo") or "")
                     if path:
-                        index_path = self.find_index_for(path) or values.get(
-                            "index_path", ""
-                        )
+                        index_path = self.find_index_for(path) or self.window[
+                            "index_path"
+                        ].get()
                         self.window["pth_path"].Update(path)
                         self.window["index_path"].Update(index_path)
-                        self.gui_config.pth_path = path
-                        self.gui_config.index_path = index_path
-                        self.save_selection(
-                            {"pth_path": path, "index_path": index_path}
-                        )
-                        if flag_vc:
-                            self.stop_stream()
+                        self.on_paths_changed(path, index_path)
                         printt(
                             i18n("已选择模型：%s（index: %s），点击“开始音频转换”加载"),
                             os.path.basename(path),
                             os.path.basename(index_path) if index_path else "无",
                         )
+                    continue
                 if event == "start_vc":
                     if flag_vc:
                         # Pressing Start while running means "reload with the
@@ -613,14 +782,9 @@ if __name__ == "__main__":
                     # The .pth is only read when a stream is started.  Changing
                     # it here must stop the old stream, otherwise the previous
                     # net_g keeps converting while the UI shows the new model.
-                    self.gui_config.pth_path = values["pth_path"]
-                    self.gui_config.index_path = values["index_path"]
-                    self.save_selection(values)
-                    if flag_vc:
-                        self.stop_stream()
-                        printt(
-                            i18n("模型/索引已更改，已停止音频转换，请重新点击“开始音频转换”")
-                        )
+                    self.on_paths_changed(
+                        values.get("pth_path", ""), values.get("index_path", "")
+                    )
                 elif event == "stop_vc" or event != "start_vc":
                     # Other parameters do not support hot update
                     self.stop_stream()
