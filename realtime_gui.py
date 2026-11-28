@@ -22,6 +22,7 @@ def printt(strr, *args):
 
 
 if __name__ == "__main__":
+    import hashlib
     import json
     import re
     import time
@@ -79,6 +80,30 @@ if __name__ == "__main__":
             self.stream = None
             self.update_devices()
             self.launcher()
+
+        def list_models(self):
+            """All .pth files available in assets/weights, for the model combo."""
+            folder = os.path.join(os.getcwd(), "assets", "weights")
+            try:
+                return sorted(
+                    os.path.join(folder, name)
+                    for name in os.listdir(folder)
+                    if name.lower().endswith(".pth")
+                ) or [""]
+            except Exception:
+                return [""]
+
+        def find_index_for(self, pth_path):
+            """Best-effort match of an added_*.index for the selected model."""
+            stem = os.path.splitext(os.path.basename(pth_path))[0].lower()
+            try:
+                for name in sorted(os.listdir(os.path.join(os.getcwd(), "logs"))):
+                    low = name.lower()
+                    if low.endswith(".index") and "added" in low and stem in low:
+                        return os.path.join(os.getcwd(), "logs", name)
+            except Exception:
+                pass
+            return ""
 
         def load(self):
             try:
@@ -152,27 +177,40 @@ if __name__ == "__main__":
                         title=i18n("加载模型"),
                         layout=[
                             [
+                                sg.Text(i18n("模型列表")),
+                                sg.Combo(
+                                    self.list_models(),
+                                    key="model_combo",
+                                    default_value=data.get("pth_path", ""),
+                                    size=(55, 1),
+                                    enable_events=True,
+                                ),
+                                sg.Button(i18n("刷新"), key="refresh_models"),
+                            ],
+                            [
                                 sg.Input(
                                     default_text=data.get("pth_path", ""),
                                     key="pth_path",
+                                    enable_events=True,
                                 ),
                                 sg.FileBrowse(
                                     i18n("选择.pth文件"),
                                     initial_folder=os.path.join(
                                         os.getcwd(), "assets/weights"
                                     ),
-                                    file_types=((". pth"),),
+                                    file_types=(("pth 文件", "*.pth"), ("所有文件", "*.*")),
                                 ),
                             ],
                             [
                                 sg.Input(
                                     default_text=data.get("index_path", ""),
                                     key="index_path",
+                                    enable_events=True,
                                 ),
                                 sg.FileBrowse(
                                     i18n("选择.index文件"),
                                     initial_folder=os.path.join(os.getcwd(), "logs"),
-                                    file_types=((". index"),),
+                                    file_types=(("index 文件", "*.index"), ("所有文件", "*.*")),
                                 ),
                             ],
                         ],
@@ -418,6 +456,10 @@ if __name__ == "__main__":
             while True:
                 event, values = self.window.read()
                 if event == sg.WINDOW_CLOSED:
+                    # Remember the picked .pth/.index even when the stream was
+                    # never restarted, so the next launch does not silently
+                    # fall back to the model stored by the last start.
+                    self.save_selection(values)
                     self.stop_stream()
                     exit()
                 if event == "reload_devices" or event == "sg_hostapi":
@@ -442,7 +484,38 @@ if __name__ == "__main__":
                     self.window["sg_output_device"].Update(
                         value=self.gui_config.sg_output_device
                     )
-                if event == "start_vc" and not flag_vc:
+                if event == "refresh_models":
+                    models = self.list_models()
+                    self.window["model_combo"].Update(values=models)
+                    printt(i18n("模型列表已刷新：%d 个"), len(models))
+                if event == "model_combo":
+                    path = values.get("model_combo") or ""
+                    if path:
+                        index_path = self.find_index_for(path) or values.get(
+                            "index_path", ""
+                        )
+                        self.window["pth_path"].Update(path)
+                        self.window["index_path"].Update(index_path)
+                        self.gui_config.pth_path = path
+                        self.gui_config.index_path = index_path
+                        self.save_selection(
+                            {"pth_path": path, "index_path": index_path}
+                        )
+                        if flag_vc:
+                            self.stop_stream()
+                        printt(
+                            i18n("已选择模型：%s（index: %s），点击“开始音频转换”加载"),
+                            os.path.basename(path),
+                            os.path.basename(index_path) if index_path else "无",
+                        )
+                if event == "start_vc":
+                    if flag_vc:
+                        # Pressing Start while running means "reload with the
+                        # current settings".  Ignoring it (the old behaviour)
+                        # left the previous net_g converting silently, which is
+                        # exactly how a model switch appeared to do nothing.
+                        printt(i18n("重新加载模型并重启音频流……"))
+                        self.stop_stream()
                     if self.set_values(values) == True:
                         printt(i18n("CUDA可用：%s"), torch.cuda.is_available())
                         self.start_vc()
@@ -518,15 +591,41 @@ if __name__ == "__main__":
                     self.gui_config.O_noise_reduce = values["O_noise_reduce"]
                 elif event in ["vc", "im"]:
                     self.function = event
+                elif event in ("pth_path", "index_path"):
+                    # The .pth is only read when a stream is started.  Changing
+                    # it here must stop the old stream, otherwise the previous
+                    # net_g keeps converting while the UI shows the new model.
+                    self.gui_config.pth_path = values["pth_path"]
+                    self.gui_config.index_path = values["index_path"]
+                    self.save_selection(values)
+                    if flag_vc:
+                        self.stop_stream()
+                        printt(
+                            i18n("模型/索引已更改，已停止音频转换，请重新点击“开始音频转换”")
+                        )
                 elif event == "stop_vc" or event != "start_vc":
                     # Other parameters do not support hot update
                     self.stop_stream()
+
+        def save_selection(self, values):
+            """Persist the .pth/.index picked in the UI without starting a stream."""
+            try:
+                data = json.loads(read_text(realtime_config_path))
+            except Exception:
+                data = {}
+            data["pth_path"] = values.get("pth_path", data.get("pth_path", ""))
+            data["index_path"] = values.get("index_path", data.get("index_path", ""))
+            try:
+                with open(realtime_config_path, "w", encoding="utf8") as j:
+                    json.dump(data, j)
+            except Exception:
+                printt(traceback.format_exc())
 
         def set_values(self, values):
             if len(values["pth_path"].strip()) == 0:
                 sg.popup(i18n("请选择pth文件"))
                 return False
-            if len(values["index_path"].strip()) == 0:
+            if len(values["index_path"].strip()) == 0 and values["index_rate"] > 0:
                 sg.popup(i18n("请选择index文件"))
                 return False
             pattern = re.compile("[^\x00-\x7F]+")
@@ -565,6 +664,34 @@ if __name__ == "__main__":
             ]
             return True
 
+        def report_loaded_model(self):
+            """Print + show which .pth is really in memory (with a weight fingerprint)."""
+            path = self.gui_config.pth_path
+            try:
+                with torch.no_grad():
+                    w = self.rvc.net_g.dec.conv_pre.weight.detach().float().cpu().numpy()
+                fingerprint = hashlib.md5(w.tobytes()).hexdigest()[:8]
+                speakers = int(self.rvc.net_g.emb_g.weight.shape[0])
+            except Exception:
+                fingerprint = "?"
+                speakers = -1
+            self.loaded_fingerprint = fingerprint
+            printt(i18n("已加载模型：%s"), os.path.basename(path))
+            printt(
+                "    path=%s version=%s tgt_sr=%s speakers=%d fingerprint=%s",
+                path,
+                getattr(self.rvc, "version", "?"),
+                getattr(self.rvc, "tgt_sr", "?"),
+                speakers,
+                fingerprint,
+            )
+            try:
+                self.window.set_title(
+                    "RVC - GUI  |  %s  [%s]" % (os.path.basename(path), fingerprint)
+                )
+            except Exception:
+                pass
+
         def start_vc(self):
             torch.cuda.empty_cache()
             self.rvc = rvc_for_realtime.RVC(
@@ -576,6 +703,7 @@ if __name__ == "__main__":
                 self.config,
                 self.rvc if hasattr(self, "rvc") else None,
             )
+            self.report_loaded_model()
             self.gui_config.samplerate = (
                 self.rvc.tgt_sr
                 if self.gui_config.sr_type == "sr_model"
