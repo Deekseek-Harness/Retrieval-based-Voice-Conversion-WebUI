@@ -49,6 +49,20 @@ if __name__ == "__main__":
     # every REPORT_INTERVAL seconds.
     VERBOSE = os.environ.get("RVC_REALTIME_VERBOSE", "0") == "1"
     REPORT_INTERVAL = 5.0  # s
+    # Event key -> label of a setting that only takes effect when the audio
+    # stream is rebuilt (block/crossfade/extra buffers are sized in start_vc).
+    # Changing one of these while converting must stop the stream *and say so*;
+    # every other event must leave the audio alone.
+    RESTART_REQUIRED = {
+        "block_time": "采样长度",
+        "crossfade_length": "淡入淡出长度",
+        "extra_time": "额外推理时长",
+        "sg_input_device": "输入设备",
+        "sg_output_device": "输出设备",
+        "sg_wasapi_exclusive": "独占 WASAPI 设备",
+        "sr_model": "使用模型采样率",
+        "sr_device": "使用设备采样率",
+    }
 
     class GUIConfig:
         def __init__(self) :
@@ -91,6 +105,10 @@ if __name__ == "__main__":
             self.perf_blocks = 0
             self.perf_slow = 0
             self.perf_last_report = time.time()
+            # Settings the running stream was actually built with.  A control
+            # event only stops the stream when its value really differs, so
+            # clicking a slider without moving it does not cut the audio.
+            self.applied_settings = None
             # label -> absolute path, rebuilt by list_models()
             self.model_paths = {}
             # row key -> original pack settings, so expanding the advanced
@@ -182,8 +200,7 @@ if __name__ == "__main__":
             self.sync_selection_display(pth_path, index_path)
             self.save_selection({"pth_path": pth_path, "index_path": index_path})
             if flag_vc and changed:
-                self.stop_stream()
-                printt(i18n("模型/索引已更改，已停止音频转换，请重新点击“开始音频转换”"))
+                self.stop_stream(i18n("模型/索引"))
 
         def toggle_advanced(self, show):
             """Collapse/expand the raw path fields without shifting the rows."""
@@ -603,6 +620,12 @@ if __name__ == "__main__":
                 [
                     sg.Button(i18n("开始音频转换"), key="start_vc"),
                     sg.Button(i18n("停止音频转换"), key="stop_vc"),
+                    sg.Text(
+                        i18n("已停止"),
+                        key="stream_state",
+                        size=(32, 1),
+                        text_color="#c0392b",
+                    ),
                     sg.Radio(
                         i18n("输入监听"),
                         "function",
@@ -652,7 +675,21 @@ if __name__ == "__main__":
                     # hidden input; refresh the name display and persist it.
                     self.on_paths_changed()
                     continue
-                if event == "reload_devices" or event == "sg_hostapi":
+                if event in ("reload_devices", "sg_hostapi"):
+                    if event == "sg_hostapi" and (
+                        values["sg_hostapi"] == self.gui_config.sg_hostapi
+                    ):
+                        # Same host API re-selected: do not tear PortAudio down
+                        # underneath a running stream for nothing.
+                        continue
+                    # PortAudio is re-initialised below, so close the stream
+                    # first; otherwise it is left dangling and the audio dies
+                    # without a trace.
+                    self.stop_stream(
+                        i18n("重载设备列表")
+                        if event == "reload_devices"
+                        else i18n("设备类型")
+                    )
                     self.gui_config.sg_hostapi = values["sg_hostapi"]
                     self.update_devices(hostapi_name=values["sg_hostapi"])
                     if self.gui_config.sg_hostapi not in self.hostapis:
@@ -674,6 +711,7 @@ if __name__ == "__main__":
                     self.window["sg_output_device"].Update(
                         value=self.gui_config.sg_output_device
                     )
+                    continue
                 if event == "refresh_models":
                     models = self.list_models()
                     self.window["model_combo"].Update(values=models)
@@ -702,7 +740,7 @@ if __name__ == "__main__":
                         # left the previous net_g converting silently, which is
                         # exactly how a model switch appeared to do nothing.
                         printt(i18n("重新加载模型并重启音频流……"))
-                        self.stop_stream()
+                        self.stop_stream(announce=False)
                     if self.set_values(values) == True:
                         printt(i18n("CUDA可用：%s"), torch.cuda.is_available())
                         self.start_vc()
@@ -733,6 +771,9 @@ if __name__ == "__main__":
                         }
                         with open(realtime_config_path, "w", encoding="utf8") as j:
                             json.dump(settings, j)
+                        # Remember what the stream is really built with; the
+                        # restart-required controls compare against this.
+                        self.applied_settings = dict(settings)
                         if self.stream is not None:
                             self.delay_time = (
                                 self.stream.latency[-1]
@@ -785,8 +826,13 @@ if __name__ == "__main__":
                     self.on_paths_changed(
                         values.get("pth_path", ""), values.get("index_path", "")
                     )
-                elif event == "stop_vc" or event != "start_vc":
-                    # Other parameters do not support hot update
+                elif event in RESTART_REQUIRED:
+                    # These only take effect when the stream is rebuilt, so a
+                    # real change has to stop it - and say why.
+                    reason = self.restart_reason(event, values)
+                    if reason:
+                        self.stop_stream(reason)
+                elif event == "stop_vc":
                     self.stop_stream()
 
         def report_perf(self, force=False):
@@ -1098,8 +1144,59 @@ if __name__ == "__main__":
                 self.rvc.cache_pitch.zero_()
                 self.rvc.cache_pitchf.zero_()
 
+        def restart_reason(self, event, values):
+            """Label of a setting whose new value needs a rebuilt stream.
+
+            Returns None while the control still matches the running stream,
+            so clicking a slider without moving it does not stop the audio.
+            """
+            label = RESTART_REQUIRED.get(event)
+            if not label:
+                return None
+            applied = getattr(self, "applied_settings", None)
+            if not applied:
+                return i18n(label)
+            if event in ("sr_model", "sr_device"):
+                wanted = "sr_model" if values.get("sr_model") else "sr_device"
+                if wanted == applied.get("sr_type"):
+                    return None
+            elif event in applied:
+                old, new = applied[event], values.get(event)
+                if isinstance(old, bool) or isinstance(new, bool):
+                    if bool(new) == bool(old):
+                        return None
+                elif isinstance(old, (int, float)) and isinstance(new, (int, float)):
+                    if abs(float(new) - float(old)) < 1e-9:
+                        return None
+                elif new == old:
+                    return None
+            return i18n(label)
+
+        def set_stream_state(self, running, reason=""):
+            """Visible 运行中/已停止 indicator, naming the setting that stopped it."""
+            try:
+                if running:
+                    self.window["stream_state"].update(
+                        value=i18n("运行中"), text_color="#1e8449"
+                    )
+                elif reason:
+                    self.window["stream_state"].update(
+                        value=i18n("已停止：%s") % reason,
+                        text_color="#c0392b",
+                    )
+                else:
+                    self.window["stream_state"].update(
+                        value=i18n("已停止"), text_color="#c0392b"
+                    )
+            except Exception:
+                pass
+
         def start_stream(self):
             global flag_vc
+            if self.stream is not None:
+                # Leftover from a half-finished stop: close it instead of
+                # silently replacing it below.
+                self.stop_stream(announce=False)
             if not flag_vc:
                 flag_vc = True
                 if (
@@ -1118,18 +1215,36 @@ if __name__ == "__main__":
                     extra_settings=extra_settings,
                 )
                 self.stream.start()
+                self.set_stream_state(True)
 
-        def stop_stream(self):
+        def stop_stream(self, reason="", announce=True):
             global flag_vc
-            if flag_vc:
-                flag_vc = False
-                if self.stream is not None:
-                    self.stream.abort()
-                    self.stream.close()
-                    self.stream = None
-                    # Flush the last partial interval so a short session
-                    # still produces one line of numbers.
-                    self.report_perf(force=True)
+            was_running = flag_vc
+            flag_vc = False
+            stream, self.stream = self.stream, None
+            if stream is not None:
+                try:
+                    stream.abort()
+                    stream.close()
+                except Exception:
+                    printt(traceback.format_exc())
+            if not was_running:
+                return
+            # Flush the last partial interval so a short session still
+            # produces one line of numbers.
+            self.report_perf(force=True)
+            if announce:
+                if reason:
+                    printt(
+                        i18n(
+                            "已停止音频转换：%s 已更改，需要重建音频流，"
+                            "请重新点击“开始音频转换”"
+                        ),
+                        reason,
+                    )
+                else:
+                    printt(i18n("已停止音频转换"))
+            self.set_stream_state(False, reason)
 
         def audio_callback(
             self, indata, outdata, frames, times, status
@@ -1307,9 +1422,11 @@ if __name__ == "__main__":
                 printt(i18n("推理耗时：%.3f秒"), total_time)
 
         def update_devices(self, hostapi_name=None):
-            """获取设备列表"""
-            global flag_vc
-            flag_vc = False
+            """获取设备列表
+
+            PortAudio is terminated and re-initialised here, so callers must
+            stop the running stream first (see stop_stream).
+            """
             sd._terminate()
             sd._initialize()
             devices = sd.query_devices()
